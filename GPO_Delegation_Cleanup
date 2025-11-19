@@ -1,0 +1,141 @@
+<#
+.SYNOPSIS
+    Comprehensive GPO unresolved SID audit with detailed reporting
+
+.DESCRIPTION
+    Enhanced version with additional checks and reporting capabilities
+#>
+
+#Requires -Module ActiveDirectory
+#Requires -Module GroupPolicy
+
+# Script configuration
+$ExportPath = ".\GPO_Unresolved_SIDs_Audit_$(Get-Date -Format 'yyyyMMdd_HHmmss').csv"
+$DetailedLog = $true
+
+try {
+    Write-Host "Starting GPO Unresolved SID Audit..." -ForegroundColor Green
+    Write-Host "Domain: $((Get-ADDomain).DNSRoot)" -ForegroundColor Cyan
+    Write-Host "Timestamp: $(Get-Date)" -ForegroundColor Cyan
+    
+    $AllGPOs = Get-GPO -All
+    $Results = @()
+    $Counter = 0
+
+    foreach ($GPO in $AllGPOs) {
+        $Counter++
+        $PercentComplete = [math]::Round(($Counter / $AllGPOs.Count) * 100, 2)
+        Write-Progress -Activity "Auditing GPO Permissions" -Status "$PercentComplete% Complete - Processing: $($GPO.DisplayName)" -PercentComplete $PercentComplete
+
+        try {
+            $GPOPermissions = Get-GPPermission -Guid $GPO.Id -All -ErrorAction Stop
+            
+            foreach ($Permission in $GPOPermissions) {
+                $IsUnresolved = $false
+                $ResolutionStatus = "Resolved"
+                
+                # Check for various types of unresolved SIDs
+                if ($Permission.Trustee.SidType -eq "Unknown") {
+                    $IsUnresolved = $true
+                    $ResolutionStatus = "Unknown SID"
+                }
+                elseif ($Permission.Trustee.SidType -eq "Invalid") {
+                    $IsUnresolved = $true
+                    $ResolutionStatus = "Invalid SID"
+                }
+                elseif ($Permission.Trustee.SidType -eq "Deleted") {
+                    $IsUnresolved = $true
+                    $ResolutionStatus = "Deleted Object"
+                }
+                elseif ($null -eq $Permission.Trustee.Target -or $Permission.Trustee.Target -eq "") {
+                    $IsUnresolved = $true
+                    $ResolutionStatus = "No Target Object"
+                }
+
+                if ($IsUnresolved) {
+                    # Attempt to resolve SID for additional context
+                    $ResolvedName = "Unresolvable"
+                    try {
+                        $SidObject = New-Object System.Security.Principal.SecurityIdentifier($Permission.Trustee.Sid)
+                        $ResolvedName = $SidObject.Translate([System.Security.Principal.NTAccount]).Value
+                    }
+                    catch {
+                        $ResolvedName = "Cannot resolve SID"
+                    }
+
+                    $ResultObject = [PSCustomObject]@{
+                        Timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+                        GPOName = $GPO.DisplayName
+                        GPOId = $GPO.Id
+                        GPODomain = $GPO.DomainName
+                        GPOCreated = $GPO.CreationTime
+                        GPOModified = $GPO.ModificationTime
+                        GPOStatus = $GPO.GpoStatus
+                        GPODescription = if ($GPO.Description) { $GPO.Description } else { "No Description" }
+                        PermissionType = $Permission.Permission
+                        TrusteeName = $Permission.Trustee.Name
+                        TrusteeSid = $Permission.Trustee.Sid
+                        TrusteeSidType = $Permission.Trustee.SidType
+                        TrusteeDomain = $Permission.Trustee.Domain
+                        ResolutionStatus = $ResolutionStatus
+                        AttemptedResolution = $ResolvedName
+                        IsUnresolved = $true
+                        PermissionInherited = $Permission.Inherited
+                        IsDisabled = ($GPO.GpoStatus -ne "AllSettingsEnabled")
+                    }
+                    
+                    $Results += $ResultObject
+                    
+                    if ($DetailedLog) {
+                        Write-Host "UNRESOLVED SID: $($GPO.DisplayName) - $($Permission.Trustee.Sid) [$ResolutionStatus]" -ForegroundColor Red
+                    }
+                }
+            }
+        }
+        catch {
+            Write-Warning "Failed to process GPO '$($GPO.DisplayName)': $($_.Exception.Message)"
+        }
+    }
+
+    Write-Progress -Activity "Auditing GPO Permissions" -Completed
+
+    # Export and report results
+    if ($Results.Count -gt 0) {
+        # Export to CSV
+        $Results | Export-Csv -Path $ExportPath -NoTypeInformation -Encoding UTF8
+        
+        # Generate summary report
+        $Summary = $Results | Group-Object ResolutionStatus | ForEach-Object {
+            [PSCustomObject]@{
+                'Issue Type' = $_.Name
+                'Count' = $_.Count
+                'Percentage' = "{0:P2}" -f ($_.Count / $Results.Count)
+            }
+        }
+
+        Write-Host "`n" + "="*60 -ForegroundColor Green
+        Write-Host "AUDIT COMPLETE" -ForegroundColor Green
+        Write-Host "="*60 -ForegroundColor Green
+        Write-Host "Total GPOs processed: $($AllGPOs.Count)" -ForegroundColor White
+        Write-Host "GPOs with unresolved SIDs: $(($Results | Group-Object GPOName).Count)" -ForegroundColor Yellow
+        Write-Host "Total unresolved SID entries: $($Results.Count)" -ForegroundColor Red
+        Write-Host "Output file: $ExportPath" -ForegroundColor Cyan
+        
+        Write-Host "`nSummary by Issue Type:" -ForegroundColor Yellow
+        $Summary | Format-Table -AutoSize
+        
+        Write-Host "`nAffected GPOs:" -ForegroundColor Yellow
+        $Results | Group-Object GPOName | Sort-Object Count -Descending | ForEach-Object {
+            Write-Host "  - $($_.Name): $($_.Count) issues" -ForegroundColor White
+        }
+    }
+    else {
+        Write-Host "`nNo unresolved SIDs found in any GPO permissions. Domain is clean!" -ForegroundColor Green
+    }
+}
+catch {
+    Write-Error "Critical script error: $($_.Exception.Message)"
+    Write-Host "Stack trace: $($_.ScriptStackTrace)" -ForegroundColor Red
+}
+
+Write-Host "`nScript execution finished at $(Get-Date)" -ForegroundColor Cyan
